@@ -1,6 +1,6 @@
-# PDF Crop Tool for Windows
+# PDF Crop Tool V2 for Windows
 
-一个面向 Windows 的可视化 PDF 手动裁边工具。它可以在页面预览中框选要保留的区域，也可以精确输入左、上、右、下四边的裁切量。裁剪框会随数值实时移动，第一次框选后仍可继续拖动边、角或整个选区。
+一个面向 Windows 的可视化 PDF 手动裁边工具。V2 使用高 DPI 感知和 2 倍超采样预览，在 Windows 缩放环境下显示更清晰，并重新设计了界面和四边裁切控制。
 
 提供 Windows 10/11 64 位免安装便携版；直接使用 EXE 时不需要安装 Python。
 
@@ -12,7 +12,10 @@
 - 支持多页 PDF，每页可使用不同的裁剪框。
 - 可把当前页的裁剪比例应用到全部页面。
 - 输入毫米数值时，预览中的边框实时更新。
+- 四边数值提供大号“− / ＋”按钮，每次精确调整 `0.5 mm`。
 - 框选后可继续拖动四条边、四个角，或移动整个保留区域。
+- 裁剪框提供四边和四角共 8 个清晰调节点。
+- 支持 Windows 高 DPI，PDF 页面采用 2 倍超采样高清预览。
 - 支持旋转 0°、90°、180°、270° 的页面。
 - 原 PDF 不会被覆盖，结果另存为新文件。
 - 保存时同步更新 MediaBox、CropBox、BleedBox、TrimBox 和 ArtBox。
@@ -22,7 +25,7 @@
 1. 下载并解压 `release/PDFCropTool-Portable.zip`。
 2. 保持 `PDFCropTool.exe` 和 `_internal` 文件夹位于同一目录。
 3. 双击 `PDFCropTool.exe`。
-4. 将 PDF 拖入窗口，或点击“选择 PDF…”。
+4. 将 PDF 拖入窗口，或点击“打开 PDF…”。
 5. 在预览中调整保留区域，然后点击“保存裁剪后的 PDF”。
 
 请移动整个 `PDFCropTool-Portable` 文件夹，不要只复制 EXE。

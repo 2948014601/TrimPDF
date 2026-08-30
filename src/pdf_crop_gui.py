@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-import io
+import ctypes
 import math
 import os
 from pathlib import Path
@@ -46,11 +46,55 @@ except ImportError:
 
 POINTS_PER_MM = 72.0 / 25.4
 MIN_SELECTION_FRACTION = 0.002
+PREVIEW_SUPERSAMPLE = 2.0
+MAX_PREVIEW_PIXELS = 18_000_000
 CropRect = tuple[float, float, float, float]
+
+COLORS = {
+    "window": "#eef2f7",
+    "surface": "#ffffff",
+    "surface_alt": "#f8fafc",
+    "border": "#dbe3ee",
+    "text": "#172033",
+    "muted": "#64748b",
+    "header": "#172554",
+    "header_muted": "#c7d2fe",
+    "accent": "#2563eb",
+    "accent_hover": "#1d4ed8",
+    "accent_pressed": "#1e40af",
+    "accent_soft": "#dbeafe",
+    "canvas": "#18202d",
+    "canvas_text": "#dbe5f1",
+    "selection": "#22d3ee",
+}
 
 
 class PdfCropError(RuntimeError):
     """Raised when a PDF cannot be opened, cropped, or written."""
+
+
+def enable_windows_dpi_awareness() -> None:
+    """Prevent Windows from bitmap-scaling Tk, which makes PDF previews blurry."""
+
+    if os.name != "nt":
+        return
+    try:
+        set_context = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        set_context.argtypes = (ctypes.c_void_p,)
+        set_context.restype = ctypes.c_bool
+        if set_context(ctypes.c_void_p(-4)):
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
 
 
 def require_dependencies() -> None:
@@ -231,13 +275,15 @@ class PdfCropGui:
         self.margin_after_id: str | None = None
         self.updating_margin_fields = False
         self.export_queue: queue.Queue[tuple[bool, object]] = queue.Queue()
-        self.margin_spinboxes: list[ttk.Spinbox] = []
+        self.margin_inputs: list[ttk.Entry] = []
+        self.margin_step_buttons: list[ttk.Button] = []
 
         self.file_var = tk.StringVar()
         self.output_var = tk.StringVar()
         self.page_var = tk.StringVar(value="1")
         self.page_label_var = tk.StringVar(value="尚未载入 PDF")
-        self.page_size_var = tk.StringVar(value="页面尺寸：-")
+        self.page_size_var = tk.StringVar(value="-")
+        self.preview_render_info_var = tk.StringVar(value="高清预览将在载入 PDF 后启用")
         self.status_var = tk.StringVar(value="请拖入或选择一个 PDF 文件。")
         self.apply_all_var = tk.BooleanVar(value=False)
         self.margin_vars = {
@@ -252,157 +298,465 @@ class PdfCropGui:
             variable.trace_add("write", self._on_margin_value_changed)
         self._configure_file_drop()
 
-    def _build_window(self) -> None:
-        self.root.title("PDF 手动裁边工具")
-        self.root.geometry("1050x720")
-        self.root.minsize(820, 600)
-        self.root.configure(background="#f4f6f8")
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-
+    def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
         try:
-            style.theme_use("vista")
+            style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 18, "bold"))
-        style.configure("Hint.TLabel", foreground="#536273")
-        style.configure("Save.TButton", font=("Microsoft YaHei UI", 10, "bold"))
 
-        container = ttk.Frame(self.root, padding=16)
+        base_font = ("Microsoft YaHei UI", 10)
+        style.configure(".", font=base_font)
+        style.configure("Window.TFrame", background=COLORS["window"])
+        style.configure("Card.TFrame", background=COLORS["surface"])
+        style.configure("Header.TFrame", background=COLORS["header"])
+        style.configure(
+            "HeaderTitle.TLabel",
+            background=COLORS["header"],
+            foreground="#ffffff",
+            font=("Microsoft YaHei UI", 20, "bold"),
+        )
+        style.configure(
+            "HeaderSubtitle.TLabel",
+            background=COLORS["header"],
+            foreground=COLORS["header_muted"],
+            font=("Microsoft YaHei UI", 10),
+        )
+        style.configure(
+            "Badge.TLabel",
+            background="#243876",
+            foreground="#dbeafe",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padding=(11, 6),
+        )
+        style.configure(
+            "Body.TLabel",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+        )
+        style.configure(
+            "Muted.TLabel",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+        )
+        style.configure(
+            "SectionTitle.TLabel",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Microsoft YaHei UI", 11, "bold"),
+        )
+        style.configure(
+            "Section.TLabelframe",
+            background=COLORS["surface"],
+            bordercolor=COLORS["border"],
+            borderwidth=1,
+            relief="solid",
+        )
+        style.configure(
+            "Section.TLabelframe.Label",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        style.configure(
+            "Field.TEntry",
+            fieldbackground=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["border"],
+            lightcolor=COLORS["border"],
+            darkcolor=COLORS["border"],
+            padding=(8, 7),
+        )
+        style.map(
+            "Field.TEntry",
+            bordercolor=[("focus", COLORS["accent"])],
+            lightcolor=[("focus", COLORS["accent"])],
+            darkcolor=[("focus", COLORS["accent"])],
+        )
+        style.configure(
+            "Margin.TEntry",
+            fieldbackground=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["border"],
+            lightcolor=COLORS["border"],
+            darkcolor=COLORS["border"],
+            padding=(8, 5),
+            font=("Microsoft YaHei UI", 11),
+        )
+        style.map(
+            "Margin.TEntry",
+            bordercolor=[("focus", COLORS["accent"])],
+            fieldbackground=[("disabled", "#f1f5f9")],
+            foreground=[("disabled", "#94a3b8")],
+        )
+        style.configure(
+            "Stepper.TButton",
+            background=COLORS["accent_soft"],
+            foreground=COLORS["accent_pressed"],
+            bordercolor="#93c5fd",
+            borderwidth=1,
+            padding=(5, 4),
+            relief="flat",
+            font=("Microsoft YaHei UI", 12, "bold"),
+        )
+        style.map(
+            "Stepper.TButton",
+            background=[
+                ("active", COLORS["accent"]),
+                ("pressed", COLORS["accent_pressed"]),
+                ("disabled", "#e2e8f0"),
+            ],
+            foreground=[
+                ("active", "#ffffff"),
+                ("pressed", "#ffffff"),
+                ("disabled", "#94a3b8"),
+            ],
+            bordercolor=[
+                ("active", COLORS["accent"]),
+                ("pressed", COLORS["accent_pressed"]),
+                ("disabled", "#cbd5e1"),
+            ],
+        )
+        style.configure(
+            "Modern.TCombobox",
+            fieldbackground=COLORS["surface_alt"],
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["border"],
+            arrowcolor=COLORS["muted"],
+            padding=(6, 5),
+        )
+        style.map(
+            "Modern.TCombobox",
+            fieldbackground=[("readonly", COLORS["surface_alt"])],
+            selectbackground=[("readonly", COLORS["surface_alt"])],
+            selectforeground=[("readonly", COLORS["text"])],
+            bordercolor=[("focus", COLORS["accent"])],
+        )
+        style.configure(
+            "Secondary.TButton",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["border"],
+            borderwidth=1,
+            padding=(12, 8),
+            relief="flat",
+        )
+        style.map(
+            "Secondary.TButton",
+            background=[("active", COLORS["accent_soft"]), ("pressed", "#bfdbfe")],
+            bordercolor=[("active", "#93c5fd"), ("focus", COLORS["accent"])],
+            foreground=[("disabled", "#94a3b8")],
+        )
+        style.configure(
+            "Compact.TButton",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["text"],
+            bordercolor=COLORS["border"],
+            borderwidth=1,
+            padding=(8, 5),
+            relief="flat",
+        )
+        style.map(
+            "Compact.TButton",
+            background=[("active", COLORS["accent_soft"]), ("pressed", "#bfdbfe")],
+            bordercolor=[("active", "#93c5fd"), ("focus", COLORS["accent"])],
+            foreground=[("disabled", "#94a3b8")],
+        )
+        style.configure(
+            "Accent.TButton",
+            background=COLORS["accent"],
+            foreground="#ffffff",
+            bordercolor=COLORS["accent"],
+            borderwidth=1,
+            padding=(15, 9),
+            relief="flat",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[
+                ("active", COLORS["accent_hover"]),
+                ("pressed", COLORS["accent_pressed"]),
+                ("disabled", "#93c5fd"),
+            ],
+            bordercolor=[
+                ("active", COLORS["accent_hover"]),
+                ("pressed", COLORS["accent_pressed"]),
+                ("disabled", "#93c5fd"),
+            ],
+            foreground=[("disabled", "#eff6ff")],
+        )
+        style.configure(
+            "Modern.TCheckbutton",
+            background=COLORS["surface"],
+            foreground=COLORS["text"],
+            padding=(0, 3),
+        )
+        style.map(
+            "Modern.TCheckbutton",
+            background=[("active", COLORS["surface"])],
+            foreground=[("disabled", "#94a3b8")],
+        )
+        style.configure(
+            "Status.TLabel",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+            padding=(14, 7),
+        )
+        style.configure("TPanedwindow", background=COLORS["window"], sashwidth=5)
+
+    def _configure_window_geometry(self) -> None:
+        screen_width = max(800, self.root.winfo_screenwidth())
+        screen_height = max(650, self.root.winfo_screenheight())
+        window_width = min(1240, max(900, int(screen_width * 0.88)))
+        window_height = min(840, max(650, int(screen_height * 0.86)))
+        window_width = min(window_width, max(780, screen_width - 40))
+        window_height = min(window_height, max(620, screen_height - 80))
+        offset_x = max(0, (screen_width - window_width) // 2)
+        offset_y = max(0, (screen_height - window_height) // 2)
+        self.root.geometry(f"{window_width}x{window_height}+{offset_x}+{offset_y}")
+        self.root.minsize(
+            min(920, max(780, screen_width - 80)),
+            min(680, max(600, screen_height - 100)),
+        )
+
+    def _build_window(self) -> None:
+        self.root.title("PDF 手动裁边工具 V2")
+        self._configure_window_geometry()
+        self.root.configure(background=COLORS["window"])
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self._configure_styles()
+
+        container = ttk.Frame(self.root, style="Window.TFrame", padding=(18, 16, 18, 12))
         container.pack(fill="both", expand=True)
         container.columnconfigure(0, weight=1)
-        container.rowconfigure(3, weight=1)
+        container.rowconfigure(2, weight=1)
 
-        ttk.Label(container, text="PDF 手动裁边", style="Title.TLabel").grid(
+        header = ttk.Frame(container, style="Header.TFrame", padding=(22, 17))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(
+            header,
+            text="PDF 手动裁边",
+            style="HeaderTitle.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            header,
+            text="框选保留区域，实时调整四边尺寸，原文件始终保留",
+            style="HeaderSubtitle.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(
+            header,
+            text="V2 · 高清预览",
+            style="Badge.TLabel",
+        ).grid(row=0, column=1, rowspan=2, sticky="e", padx=(20, 0))
+
+        file_row = ttk.Frame(container, style="Card.TFrame", padding=(14, 11))
+        file_row.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        file_row.columnconfigure(1, weight=1)
+        ttk.Label(file_row, text="源 PDF", style="SectionTitle.TLabel").grid(
             row=0,
             column=0,
             sticky="w",
+            padx=(0, 12),
         )
-        ttk.Label(
-            container,
-            text="在预览图上拖动鼠标框选要保留的区域；阴影部分会显示为待裁掉区域。",
-            style="Hint.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(3, 10))
-
-        file_row = ttk.Frame(container)
-        file_row.grid(row=2, column=0, sticky="ew", pady=(0, 10))
-        file_row.columnconfigure(1, weight=1)
-        ttk.Label(file_row, text="PDF：").grid(row=0, column=0, sticky="w")
-        self.file_entry = ttk.Entry(file_row, textvariable=self.file_var, state="readonly")
-        self.file_entry.grid(row=0, column=1, sticky="ew", padx=(6, 8))
-        self.open_button = ttk.Button(file_row, text="选择 PDF…", command=self.choose_file)
-        self.open_button.grid(row=0, column=2)
+        self.file_entry = ttk.Entry(
+            file_row,
+            textvariable=self.file_var,
+            state="readonly",
+            style="Field.TEntry",
+        )
+        self.file_entry.grid(row=0, column=1, sticky="ew")
+        self.open_button = ttk.Button(
+            file_row,
+            text="打开 PDF…",
+            command=self.choose_file,
+            style="Secondary.TButton",
+        )
+        self.open_button.grid(row=0, column=2, padx=(10, 0))
 
         main = ttk.Panedwindow(container, orient="horizontal")
-        main.grid(row=3, column=0, sticky="nsew")
+        main.grid(row=2, column=0, sticky="nsew")
 
-        control_panel = ttk.Frame(main, padding=(0, 0, 12, 0), width=280)
-        preview_panel = ttk.Frame(main)
+        control_panel = ttk.Frame(
+            main,
+            style="Window.TFrame",
+            padding=(0, 0, 12, 0),
+            width=310,
+        )
+        preview_panel = ttk.Frame(main, style="Card.TFrame", padding=1)
         main.add(control_panel, weight=0)
         main.add(preview_panel, weight=1)
 
-        page_frame = ttk.LabelFrame(control_panel, text="页面", padding=10)
+        page_frame = ttk.LabelFrame(
+            control_panel,
+            text="页面",
+            style="Section.TLabelframe",
+            padding=8,
+        )
         page_frame.pack(fill="x")
-        page_nav = ttk.Frame(page_frame)
+        page_nav = ttk.Frame(page_frame, style="Card.TFrame")
         page_nav.pack(fill="x")
+        for column in range(3):
+            page_nav.columnconfigure(column, weight=1)
         self.previous_button = ttk.Button(
             page_nav,
-            text="上一页",
+            text="← 上一页",
             command=lambda: self.change_page(self.current_page - 1),
             state="disabled",
+            style="Compact.TButton",
         )
-        self.previous_button.pack(side="left")
+        self.previous_button.grid(row=0, column=0, sticky="ew")
         self.page_combo = ttk.Combobox(
             page_nav,
             textvariable=self.page_var,
             state="disabled",
-            width=7,
+            width=6,
             justify="center",
+            style="Modern.TCombobox",
         )
-        self.page_combo.pack(side="left", padx=7)
+        self.page_combo.grid(row=0, column=1, sticky="ew", padx=8)
         self.page_combo.bind("<<ComboboxSelected>>", self._on_page_combo)
         self.next_button = ttk.Button(
             page_nav,
-            text="下一页",
+            text="下一页 →",
             command=lambda: self.change_page(self.current_page + 1),
             state="disabled",
+            style="Compact.TButton",
         )
-        self.next_button.pack(side="left")
-        ttk.Label(page_frame, textvariable=self.page_label_var).pack(
-            anchor="w",
-            pady=(8, 0),
-        )
-        ttk.Label(page_frame, textvariable=self.page_size_var, style="Hint.TLabel").pack(
-            anchor="w",
-            pady=(3, 0),
-        )
+        self.next_button.grid(row=0, column=2, sticky="ew")
+        page_meta = ttk.Frame(page_frame, style="Card.TFrame")
+        page_meta.pack(fill="x", pady=(7, 0))
+        ttk.Label(
+            page_meta,
+            textvariable=self.page_label_var,
+            style="Body.TLabel",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(side="left")
+        ttk.Label(
+            page_meta,
+            textvariable=self.page_size_var,
+            style="Muted.TLabel",
+            font=("Microsoft YaHei UI", 9),
+        ).pack(side="right", padx=(8, 0))
 
-        margin_frame = ttk.LabelFrame(control_panel, text="四边裁切量（mm）", padding=10)
+        margin_frame = ttk.LabelFrame(
+            control_panel,
+            text="四边裁切量（mm）",
+            style="Section.TLabelframe",
+            padding=(10, 8),
+        )
         margin_frame.pack(fill="x", pady=(12, 0))
         labels = (("left", "左"), ("top", "上"), ("right", "右"), ("bottom", "下"))
         for row, (key, label) in enumerate(labels):
-            ttk.Label(margin_frame, text=f"{label}：", width=5).grid(
-                row=row,
-                column=0,
-                sticky="w",
-                pady=2,
-            )
-            spinbox = ttk.Spinbox(
+            ttk.Label(
                 margin_frame,
-                from_=0.0,
-                to=1000.0,
-                increment=0.5,
-                width=12,
+                text=f"{label}：",
+                width=5,
+                style="Body.TLabel",
+            ).grid(row=row, column=0, sticky="w", pady=2)
+            value_control = ttk.Frame(margin_frame, style="Card.TFrame")
+            value_control.grid(row=row, column=1, sticky="ew", pady=2)
+            value_control.columnconfigure(0, weight=1)
+            margin_input = ttk.Entry(
+                value_control,
                 textvariable=self.margin_vars[key],
                 state="disabled",
+                justify="right",
+                style="Margin.TEntry",
             )
-            spinbox.grid(row=row, column=1, sticky="ew", pady=2)
-            spinbox.bind("<Return>", lambda _event: self.apply_margin_values())
-            self.margin_spinboxes.append(spinbox)
+            margin_input.grid(row=0, column=0, sticky="ew")
+            margin_input.bind("<Return>", lambda _event: self.apply_margin_values())
+            margin_input.bind(
+                "<Down>",
+                lambda _event, name=key: self._step_margin(name, -0.5),
+            )
+            margin_input.bind(
+                "<Up>",
+                lambda _event, name=key: self._step_margin(name, 0.5),
+            )
+            decrease_button = ttk.Button(
+                value_control,
+                text="−",
+                width=3,
+                command=lambda name=key: self._step_margin(name, -0.5),
+                state="disabled",
+                style="Stepper.TButton",
+            )
+            decrease_button.grid(row=0, column=1, sticky="ns", padx=(6, 3))
+            increase_button = ttk.Button(
+                value_control,
+                text="＋",
+                width=3,
+                command=lambda name=key: self._step_margin(name, 0.5),
+                state="disabled",
+                style="Stepper.TButton",
+            )
+            increase_button.grid(row=0, column=2, sticky="ns")
+            self.margin_inputs.append(margin_input)
+            self.margin_step_buttons.extend((decrease_button, increase_button))
         margin_frame.columnconfigure(1, weight=1)
         self.apply_values_button = ttk.Button(
             margin_frame,
-            text="应用数值",
+            text="应用精确数值",
             command=self.apply_margin_values,
             state="disabled",
+            style="Compact.TButton",
         )
-        self.apply_values_button.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 2))
+        self.apply_values_button.grid(
+            row=4,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            pady=(7, 0),
+        )
 
+        options_frame = ttk.Frame(control_panel, style="Card.TFrame", padding=(10, 7))
+        options_frame.pack(fill="x", pady=(10, 0))
+        options_frame.columnconfigure(0, weight=1)
         self.apply_all_check = ttk.Checkbutton(
-            control_panel,
-            text="把本页裁剪比例应用到全部页面",
+            options_frame,
+            text="将本页比例应用到全部页面",
             variable=self.apply_all_var,
             state="disabled",
+            style="Modern.TCheckbutton",
         )
-        self.apply_all_check.pack(anchor="w", pady=(12, 0))
-
+        self.apply_all_check.grid(row=0, column=0, sticky="w")
         self.reset_button = ttk.Button(
-            control_panel,
-            text="重置本页裁剪框",
+            options_frame,
+            text="重置本页",
             command=self.reset_current_crop,
             state="disabled",
+            style="Compact.TButton",
         )
-        self.reset_button.pack(fill="x", pady=(10, 0))
+        self.reset_button.grid(row=0, column=1, sticky="e", padx=(8, 0))
 
-        ttk.Separator(control_panel).pack(fill="x", pady=14)
+        preview_header = ttk.Frame(preview_panel, style="Card.TFrame", padding=(14, 11))
+        preview_header.pack(fill="x")
+        preview_header.columnconfigure(0, weight=1)
         ttk.Label(
-            control_panel,
-            text=(
-                "操作提示：\n"
-                "1. 在右侧页面上按住鼠标左键拖动。\n"
-                "2. 拖四角或四条边可继续调整。\n"
-                "3. 拖框内区域可整体移动。\n"
-                "4. 毫米数值变化会实时更新预览。\n"
-                "5. 未设置裁剪框的页面保持原样。"
-            ),
-            style="Hint.TLabel",
-            justify="left",
-            wraplength=255,
-        ).pack(anchor="w")
+            preview_header,
+            text="页面预览",
+            style="SectionTitle.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            preview_header,
+            textvariable=self.preview_render_info_var,
+            style="Muted.TLabel",
+        ).grid(row=0, column=1, sticky="e", padx=(12, 0))
 
-        self.canvas = tk.Canvas(
+        canvas_shell = tk.Frame(
             preview_panel,
-            background="#30343b",
+            background=COLORS["border"],
+            padx=1,
+            pady=1,
+            bd=0,
+        )
+        canvas_shell.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.canvas = tk.Canvas(
+            canvas_shell,
+            background=COLORS["canvas"],
             highlightthickness=0,
             cursor="crosshair",
         )
@@ -410,9 +764,10 @@ class PdfCropGui:
         self.canvas.create_text(
             400,
             280,
-            text="拖入 PDF 或点击“选择 PDF”",
-            fill="#d5dbe2",
-            font=("Microsoft YaHei UI", 15),
+            text="拖入 PDF\n或点击上方“打开 PDF”",
+            fill=COLORS["canvas_text"],
+            font=("Microsoft YaHei UI", 15, "bold"),
+            justify="center",
             tags=("placeholder",),
         )
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
@@ -422,36 +777,47 @@ class PdfCropGui:
         self.canvas.bind("<Leave>", self._on_pointer_leave)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
 
-        output_row = ttk.Frame(container)
-        output_row.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        output_row = ttk.Frame(container, style="Card.TFrame", padding=(14, 11))
+        output_row.grid(row=3, column=0, sticky="ew", pady=(12, 0))
         output_row.columnconfigure(1, weight=1)
-        ttk.Label(output_row, text="输出：").grid(row=0, column=0, sticky="w")
-        self.output_entry = ttk.Entry(output_row, textvariable=self.output_var)
-        self.output_entry.grid(row=0, column=1, sticky="ew", padx=(6, 8))
+        ttk.Label(output_row, text="输出文件", style="SectionTitle.TLabel").grid(
+            row=0,
+            column=0,
+            sticky="w",
+            padx=(0, 12),
+        )
+        self.output_entry = ttk.Entry(
+            output_row,
+            textvariable=self.output_var,
+            style="Field.TEntry",
+        )
+        self.output_entry.grid(row=0, column=1, sticky="ew")
         self.output_button = ttk.Button(
             output_row,
-            text="另存为…",
+            text="选择位置…",
             command=self.choose_output,
             state="disabled",
+            style="Secondary.TButton",
         )
-        self.output_button.grid(row=0, column=2)
+        self.output_button.grid(row=0, column=2, padx=(10, 0))
         self.save_button = ttk.Button(
             output_row,
             text="保存裁剪后的 PDF",
-            style="Save.TButton",
+            style="Accent.TButton",
             command=self.save_pdf,
             state="disabled",
         )
-        self.save_button.grid(row=0, column=3, padx=(8, 0), ipadx=10, ipady=4)
+        self.save_button.grid(row=0, column=3, padx=(10, 0))
 
-        status = ttk.Label(
-            self.root,
+        status_frame = ttk.Frame(self.root, style="Card.TFrame")
+        status_frame.pack(side="bottom", fill="x")
+        ttk.Separator(status_frame).pack(fill="x")
+        ttk.Label(
+            status_frame,
             textvariable=self.status_var,
             anchor="w",
-            relief="sunken",
-            padding=(8, 4),
-        )
-        status.pack(side="bottom", fill="x")
+            style="Status.TLabel",
+        ).pack(fill="x")
 
         self.root.bind("<Control-o>", lambda _event: self.choose_file())
         self.root.bind("<Control-s>", lambda _event: self.save_pdf())
@@ -534,8 +900,10 @@ class PdfCropGui:
         self.apply_values_button.configure(state="normal")
         self.reset_button.configure(state="normal")
         self.apply_all_check.configure(state="normal")
-        for spinbox in self.margin_spinboxes:
-            spinbox.configure(state="normal")
+        for margin_input in self.margin_inputs:
+            margin_input.configure(state="normal")
+        for button in self.margin_step_buttons:
+            button.configure(state="normal")
         self.status_var.set(f"已载入 {document.page_count} 页；请拖动鼠标框选保留区域。")
         self.render_current_page()
 
@@ -564,22 +932,38 @@ class PdfCropGui:
             page_rect = page.rect
             canvas_width = max(320, self.canvas.winfo_width())
             canvas_height = max(320, self.canvas.winfo_height())
-            available_width = max(100.0, canvas_width - 32.0)
-            available_height = max(100.0, canvas_height - 32.0)
-            scale = min(
+            available_width = max(100.0, canvas_width - 40.0)
+            available_height = max(100.0, canvas_height - 40.0)
+            display_scale = min(
                 available_width / max(1.0, page_rect.width),
                 available_height / max(1.0, page_rect.height),
-                2.5,
             )
-            scale = max(0.08, scale)
+            target_width = max(1, round(page_rect.width * display_scale))
+            target_height = max(1, round(page_rect.height * display_scale))
+            target_pixels = max(1, target_width * target_height)
+            supersample = min(
+                PREVIEW_SUPERSAMPLE,
+                math.sqrt(MAX_PREVIEW_PIXELS / target_pixels),
+            )
+            supersample = max(1.0, supersample)
+            render_scale = display_scale * supersample
             pixmap = page.get_pixmap(
-                matrix=fitz.Matrix(scale, scale),
+                matrix=fitz.Matrix(render_scale, render_scale),
                 colorspace=fitz.csRGB,
                 alpha=False,
                 annots=True,
             )
-            image = Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
-            self.page_photo = ImageTk.PhotoImage(image)
+            image = Image.frombytes(
+                "RGB",
+                (pixmap.width, pixmap.height),
+                pixmap.samples,
+            )
+            if image.size != (target_width, target_height):
+                image = image.resize(
+                    (target_width, target_height),
+                    Image.Resampling.LANCZOS,
+                )
+            self.page_photo = ImageTk.PhotoImage(image, master=self.root)
             offset_x = (canvas_width - image.width) / 2.0
             offset_y = (canvas_height - image.height) / 2.0
 
@@ -600,7 +984,10 @@ class PdfCropGui:
             self.page_label_var.set(f"第 {self.current_page + 1} 页 / 共 {page_count} 页")
             width_mm = page_rect.width / POINTS_PER_MM
             height_mm = page_rect.height / POINTS_PER_MM
-            self.page_size_var.set(f"当前可见尺寸：{width_mm:.1f} × {height_mm:.1f} mm")
+            self.page_size_var.set(f"{width_mm:.1f} × {height_mm:.1f} mm")
+            self.preview_render_info_var.set(
+                f"高清渲染 · {target_width} × {target_height} px · {supersample:.1f}× 采样"
+            )
             self.previous_button.configure(
                 state="normal" if self.current_page > 0 else "disabled"
             )
@@ -612,10 +999,12 @@ class PdfCropGui:
 
     def _on_canvas_resize(self, _event=None) -> None:
         if self.document is None:
+            if _event is not None:
+                self.canvas.coords("placeholder", _event.width / 2.0, _event.height / 2.0)
             return
         if self.resize_after_id is not None:
             self.root.after_cancel(self.resize_after_id)
-        self.resize_after_id = self.root.after(180, self._finish_resize)
+        self.resize_after_id = self.root.after(120, self._finish_resize)
 
     def _finish_resize(self) -> None:
         self.resize_after_id = None
@@ -838,7 +1227,7 @@ class PdfCropGui:
 
         shade_options = {
             "fill": "#11151a",
-            "stipple": "gray50",
+            "stipple": "gray25",
             "outline": "",
             "tags": ("crop_overlay",),
         }
@@ -851,19 +1240,29 @@ class PdfCropGui:
             top,
             right,
             bottom,
-            outline="#00d9ff",
-            width=3,
+            outline=COLORS["selection"],
+            width=2,
             tags=("crop_overlay",),
         )
-        handle_size = 5
-        for x, y in ((left, top), (right, top), (left, bottom), (right, bottom)):
-            self.canvas.create_rectangle(
+        handles = (
+            (left, top, 6),
+            ((left + right) / 2.0, top, 4),
+            (right, top, 6),
+            (left, (top + bottom) / 2.0, 4),
+            (right, (top + bottom) / 2.0, 4),
+            (left, bottom, 6),
+            ((left + right) / 2.0, bottom, 4),
+            (right, bottom, 6),
+        )
+        for x, y, handle_size in handles:
+            self.canvas.create_oval(
                 x - handle_size,
                 y - handle_size,
                 x + handle_size,
                 y + handle_size,
-                fill="#00d9ff",
-                outline="#ffffff",
+                fill="#ffffff",
+                outline=COLORS["selection"],
+                width=2,
                 tags=("crop_overlay",),
             )
 
@@ -898,6 +1297,19 @@ class PdfCropGui:
         if self.margin_after_id is not None:
             self.root.after_cancel(self.margin_after_id)
         self.margin_after_id = self.root.after(90, self._apply_margin_values_live)
+
+    def _step_margin(self, key: str, delta: float) -> None:
+        if self.document is None or self.busy:
+            return
+        self._cancel_pending_margin_update()
+        try:
+            current = float(self.margin_vars[key].get().strip().replace(",", "."))
+            if not math.isfinite(current):
+                raise ValueError
+        except (KeyError, ValueError):
+            current = 0.0
+        self.margin_vars[key].set(f"{max(0.0, current + delta):.2f}")
+        self._flush_pending_margin_update()
 
     def _cancel_pending_margin_update(self) -> None:
         if self.margin_after_id is not None:
@@ -1074,10 +1486,22 @@ class PdfCropGui:
         )
         self.reset_button.configure(state=state if self.document is not None else "disabled")
         self.apply_all_check.configure(state=state)
-        for spinbox in self.margin_spinboxes:
-            spinbox.configure(state=state if self.document is not None else "disabled")
+        for margin_input in self.margin_inputs:
+            margin_input.configure(state=state if self.document is not None else "disabled")
+        for button in self.margin_step_buttons:
+            button.configure(state=state if self.document is not None else "disabled")
         if self.document is not None:
             self.page_combo.configure(state="disabled" if value else "readonly")
+            self.previous_button.configure(
+                state="normal" if not value and self.current_page > 0 else "disabled"
+            )
+            self.next_button.configure(
+                state=(
+                    "normal"
+                    if not value and self.current_page + 1 < self.document.page_count
+                    else "disabled"
+                )
+            )
         self.canvas.configure(cursor="wait" if value else "crosshair")
 
     def close(self, force: bool = False) -> None:
@@ -1105,6 +1529,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_argument_parser().parse_args(argv)
     require_dependencies()
+    enable_windows_dpi_awareness()
     safe_drop_available = False
     if TkinterDnD is not None:
         try:
